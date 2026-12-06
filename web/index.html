@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>KH Timer</title>
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="styles.css?v=21">
+<meta name="theme-color" content="#1b2430">
+</head>
+<body>
+
+<header id="topbar">
+  <h1>KH Timer</h1>
+  <div class="topbar-actions">
+    <button id="bellBtn" class="icon-btn" title="Ring bell">&#128276;</button>
+    <button id="settingsBtn" class="icon-btn" title="Settings">&#9881;</button>
+  </div>
+</header>
+
+<div id="modeTabs" class="mode-tabs">
+  <button class="mode-tab" data-mode="weekday">Weekday Meeting</button>
+  <button class="mode-tab" data-mode="weekend">Weekend Meeting</button>
+</div>
+
+<main id="main">
+  <div id="connectionBanner" class="banner hidden"></div>
+  <ul id="timerList"></ul>
+  <p id="emptyState" class="empty hidden">No agenda items found. Check your connection settings.</p>
+</main>
+
+<button id="clearLastBtn" class="icon-btn floating-trash" title="Clear all LAST times">&#128465;</button>
+
+<!-- Settings panel -->
+<div id="settingsOverlay" class="overlay hidden">
+  <div class="panel">
+    <h2>Connection Settings</h2>
+    <label>OnlyT PC IP address
+      <input id="ipInput" type="text" inputmode="decimal" placeholder="192.168.1.50">
+    </label>
+    <label>Port
+      <input id="portInput" type="number" placeholder="8096">
+    </label>
+    <label>Duration step (seconds)
+      <input id="stepInput" type="number" placeholder="60">
+    </label>
+    <label>Poll interval (seconds)
+      <input id="pollInput" type="number" placeholder="3">
+    </label>
+    <div class="panel-actions">
+      <button id="testBtn" class="btn secondary">Test Connection</button>
+      <button id="saveBtn" class="btn primary">Save</button>
+    </div>
+    <p id="testResult"></p>
+    <button id="closeSettingsBtn" class="btn bordered">Close</button>
+    <p id="versionLabel" class="version-label"></p>
+    <button id="aboutBtn" class="btn text">About this build</button>
+  </div>
+</div>
+
+<!-- About / technical info panel -->
+<div id="aboutOverlay" class="overlay hidden">
+  <div class="panel">
+    <h2>About This Build</h2>
+    <p class="about-text">
+      This app is a custom-built remote control and timer display for OnlyT.
+      It talks directly to OnlyT's own API running on the sound/laptop PC —
+      it does not store or manage any meeting schedule itself, it simply
+      mirrors and adjusts whatever OnlyT currently has loaded.
+    </p>
+    <button id="closeAboutBtn" class="btn bordered">Close</button>
+  </div>
+</div>
+
+<!-- Clear-LAST confirmation -->
+<div id="clearConfirmOverlay" class="overlay hidden">
+  <div class="panel">
+    <h2>Clear LAST times</h2>
+    <p class="about-text">Do you want to clear all timing finish times from this session?</p>
+    <div class="panel-actions">
+      <button id="clearCancelBtn" class="btn secondary">Cancel</button>
+      <button id="clearConfirmBtn" class="btn primary">Clear</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js?v=21"></script>
+</body>
+</html>

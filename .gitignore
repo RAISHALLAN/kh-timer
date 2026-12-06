@@ -1,0 +1,25 @@
+# Signing keys / secrets — never commit these
+android/app/release-key.jks
+android/keystore.properties
+*.jks
+*.keystore
+keystore.properties
+
+# Local machine config (SDK path etc.) — machine-specific
+android/local.properties
+local.properties
+
+# Build output
+android/app/build/
+android/build/
+android/.gradle/
+*.apk
+*.aab
+
+# Android Studio / IDE
+.idea/
+*.iml
+.DS_Store
+
+# Gradle wrapper cache (none checked in; this project uses a system Gradle install)
+.gradle/

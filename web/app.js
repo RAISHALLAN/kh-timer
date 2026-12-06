@@ -1,0 +1,748 @@
+(function () {
+  "use strict";
+
+  var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3 };
+  var STORAGE_KEY = "onlyt-remote-settings";
+  var APP_VERSION = "1.2.3";
+  var BUILD_DATE = "2026-12-06";
+
+  var state = {
+    settings: loadSettings(),
+    // "weekday" or "weekend" — picks which section-label set to show. Defaults
+    // fresh on every app open to whatever today actually is (Sat/Sun = weekend),
+    // matching OnlyT's own Automatic mode, rather than remembering whatever tab
+    // was last tapped — so nobody has to touch either app for this to be right.
+    meetingMode: autoMeetingModeForToday(),
+    items: [],
+    status: null,
+    pollTimer: null,
+    collapsed: {}, // sectionKey -> bool
+    pending: {}, // talkId -> true while a start/stop request is in flight
+    refreshToken: 0, // guards against an older, slower refresh() overwriting a newer one
+    liveClock: null, // the one currently-live talk's countdown anchor, re-synced on every refresh
+    completedThisSession: {} // talkId -> true once observed to stop running during this page load;
+    // deliberately in-memory only (never persisted), so a close/reopen of the
+    // webapp starts with none of OnlyT's own leftover completedTimeSecs shown.
+  };
+
+  var els = {
+    list: document.getElementById("timerList"),
+    empty: document.getElementById("emptyState"),
+    banner: document.getElementById("connectionBanner"),
+    settingsBtn: document.getElementById("settingsBtn"),
+    bellBtn: document.getElementById("bellBtn"),
+    overlay: document.getElementById("settingsOverlay"),
+    ipInput: document.getElementById("ipInput"),
+    portInput: document.getElementById("portInput"),
+    stepInput: document.getElementById("stepInput"),
+    pollInput: document.getElementById("pollInput"),
+    testBtn: document.getElementById("testBtn"),
+    saveBtn: document.getElementById("saveBtn"),
+    closeSettingsBtn: document.getElementById("closeSettingsBtn"),
+    testResult: document.getElementById("testResult"),
+    clearLastBtn: document.getElementById("clearLastBtn"),
+    modeTabs: document.getElementById("modeTabs"),
+    versionLabel: document.getElementById("versionLabel"),
+    aboutBtn: document.getElementById("aboutBtn"),
+    aboutOverlay: document.getElementById("aboutOverlay"),
+    closeAboutBtn: document.getElementById("closeAboutBtn"),
+    clearConfirmOverlay: document.getElementById("clearConfirmOverlay"),
+    clearCancelBtn: document.getElementById("clearCancelBtn"),
+    clearConfirmBtn: document.getElementById("clearConfirmBtn")
+  };
+
+  function loadSettings() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return Object.assign({}, DEFAULTS);
+      var parsed = JSON.parse(raw);
+      return Object.assign({}, DEFAULTS, parsed);
+    } catch (e) {
+      return Object.assign({}, DEFAULTS);
+    }
+  }
+
+  function saveSettings(s) {
+    state.settings = s;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+  }
+
+  // Saturday/Sunday counts as the weekend meeting, Monday-Friday as midweek.
+  function autoMeetingModeForToday() {
+    var day = new Date().getDay(); // 0 = Sunday ... 6 = Saturday
+    return (day === 0 || day === 6) ? "weekend" : "weekday";
+  }
+
+  function baseUrl() {
+    var s = state.settings;
+    return "http://" + s.ip + ":" + s.port + "/api/v4";
+  }
+
+  function hasValidConnection() {
+    return !!(state.settings.ip && state.settings.port);
+  }
+
+  function apiFetch(path, options) {
+    options = options || {};
+    var url = baseUrl() + path;
+    var opts = Object.assign({ method: "GET" }, options);
+    if (opts.body && typeof opts.body !== "string") {
+      opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      opts.body = JSON.stringify(opts.body);
+    }
+    return fetch(url, opts).then(function (res) {
+      if (!res.ok) {
+        return res.text().then(function (t) {
+          throw new Error("HTTP " + res.status + (t ? (": " + t) : ""));
+        });
+      }
+      var ct = res.headers.get("content-type") || "";
+      if (ct.indexOf("application/json") !== -1) return res.json();
+      return res.text();
+    });
+  }
+
+  function showBanner(msg) {
+    if (!msg) {
+      els.banner.classList.add("hidden");
+      els.banner.textContent = "";
+      return;
+    }
+    els.banner.textContent = msg;
+    els.banner.classList.remove("hidden");
+  }
+
+  function fmtDuration(totalSecs) {
+    totalSecs = Math.max(0, Math.round(totalSecs || 0));
+    var m = Math.floor(totalSecs / 60);
+    var s = totalSecs % 60;
+    return m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  // Counts past zero into overtime (e.g. "+0:05") instead of clamping at 0,
+  // since that's the whole point of a live "how are we doing right now" readout.
+  function fmtSigned(totalSecs) {
+    var neg = totalSecs < 0;
+    var abs = Math.round(Math.abs(totalSecs));
+    var m = Math.floor(abs / 60);
+    var s = abs % 60;
+    return (neg ? "+" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  // How far off the planned time the talk actually ran, once it's been stopped.
+  // OnlyT reports the actual elapsed time as completedTimeSecs (per the real device
+  // response you shared); comparing it to the currently-shown planned duration
+  // gives the under/over figure, e.g. "-0:04" (finished early) or "+0:02" (ran over).
+  function completedDeltaSecs(item) {
+    if (typeof item.completedTimeSecs !== "number") return null;
+    return item.completedTimeSecs - plannedDuration(item);
+  }
+
+  function fmtCompletedDelta(deltaSecs) {
+    var sign = deltaSecs > 0 ? "+" : (deltaSecs < 0 ? "-" : "");
+    var abs = Math.round(Math.abs(deltaSecs));
+    var m = Math.floor(abs / 60);
+    var s = abs % 60;
+    return sign + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  // OnlyT's status.timeElapsed looks like "00:01:23" or "00:01:23.456".
+  function parseElapsed(str) {
+    if (!str || typeof str !== "string") return 0;
+    var parts = str.split(":");
+    if (parts.length < 3) return 0;
+    var h = parseInt(parts[0], 10) || 0;
+    var m = parseInt(parts[1], 10) || 0;
+    var s = parseFloat(parts[2]) || 0;
+    return h * 3600 + m * 60 + s;
+  }
+
+  // OnlyT has no per-item "running" field. Instead GET /timers returns a single
+  // top-level "status" object (the currently selected talk in OnlyT's own window),
+  // with status.talkId and status.isRunning. A timer counts as running only when
+  // it's the one named by status.talkId AND status.isRunning is true.
+  function isRunning(item) {
+    var status = state.status;
+    if (!status || typeof status.isRunning !== "boolean") return false;
+    return status.isRunning && String(status.talkId) === String(item.talkId);
+  }
+
+  function isPaused(item) {
+    var status = state.status;
+    if (!status || typeof status.isPaused !== "boolean") return false;
+    return status.isPaused && String(status.talkId) === String(item.talkId);
+  }
+
+  function plannedDuration(item) {
+    if (typeof item.modifiedDurationSecs === "number") return item.modifiedDurationSecs;
+    if (typeof item.originalDurationSecs === "number") return item.originalDurationSecs;
+    return 0;
+  }
+
+  function sectionLabel(item) {
+    return item.meetingSectionNameLocalised || item.meetingSectionNameInternal || "Other";
+  }
+
+  // The congregation's preferred wording for the three standard midweek section
+  // headers, overriding whatever shorter name OnlyT itself reports. Only applied
+  // in Weekday mode — Weekend mode always shows OnlyT's own section labels,
+  // since the custom wording is specific to the midweek meeting's own parts.
+  function sectionDisplayLabel(key, fallbackLabel) {
+    if (state.meetingMode !== "weekday") return fallbackLabel;
+    var k = (key || "").toLowerCase();
+    if (k.indexOf("treasur") !== -1) return "Treasures From God's Word";
+    if (k.indexOf("minist") !== -1) return "Apply Yourself To The Field Ministry";
+    if (k.indexOf("living") !== -1 || k.indexOf("christian") !== -1) return "Living As Christians";
+    return fallbackLabel;
+  }
+
+  // Groups by the internal name (stable key even if localisation/translation changes
+  // the displayed text), falling back to the localised name when internal is absent.
+  function sectionKey(item) {
+    return item.meetingSectionNameInternal || item.meetingSectionNameLocalised || "other";
+  }
+
+  // Colour-codes the three standard midweek sections; only in Weekday mode.
+  // Weekend mode gets a neutral default rather than guessing a wrong colour.
+  function sectionColorClass(key) {
+    if (state.meetingMode !== "weekday") return "section-other";
+    var k = (key || "").toLowerCase();
+    if (k.indexOf("treasur") !== -1) return "section-treasures";
+    if (k.indexOf("minist") !== -1) return "section-ministry";
+    if (k.indexOf("living") !== -1 || k.indexOf("christian") !== -1) return "section-living";
+    return "section-other";
+  }
+
+  // Section keys that only ever belong to the other meeting type. Filtering on
+  // this stable internal key (rather than the talk title or exact duration,
+  // which change week to week as the actual talks/timings are assigned) means
+  // the filter keeps working no matter what that week's weekday programme is.
+  // Confirmed against a real OnlyT weekend response: both Public Talk and
+  // Watchtower Study are tagged with the single internal key "Weekend"
+  // (talk-specific titles, but one shared section key) rather than separate
+  // "public"/"watchtower" keys.
+  var WEEKEND_ONLY_KEYS = ["weekend"];
+  var WEEKDAY_ONLY_KEYS = ["treasur", "minist", "living"];
+
+  // Filters items down to just the ones belonging to the selected meeting type.
+  // OnlyT only ever has ONE meeting's items loaded at a time (there's no API to
+  // switch it — that's a manual, PC-side setting), so if the tablet's tab is set
+  // to, say, Weekend while OnlyT is still serving the midweek meeting, this
+  // correctly filters everything out rather than leaking the wrong items through.
+  function itemsForCurrentMode(items) {
+    var excluded = state.meetingMode === "weekend" ? WEEKDAY_ONLY_KEYS
+      : state.meetingMode === "weekday" ? WEEKEND_ONLY_KEYS
+      : [];
+    if (!excluded.length) return items;
+    return items.filter(function (item) {
+      var k = sectionKey(item).toLowerCase();
+      return !excluded.some(function (bad) { return k.indexOf(bad) !== -1; });
+    });
+  }
+
+  function groupBySection(items) {
+    items = itemsForCurrentMode(items);
+    var order = [];
+    var map = {};
+    items.forEach(function (item) {
+      var key = sectionKey(item);
+      if (!map[key]) {
+        map[key] = { key: key, label: sectionDisplayLabel(key, sectionLabel(item)), items: [] };
+        order.push(key);
+      }
+      map[key].items.push(item);
+    });
+    return order.map(function (key) { return map[key]; });
+  }
+
+  // OnlyT's own status is a single global slot (one talkId at a time), so only
+  // one item can genuinely be running/paused at once anyway — but mashing
+  // Start on a second item while the first is still catching up (see
+  // waitForExpectedRunning) is exactly what produced the "glitchy" behaviour.
+  // Blocking Start on every item except whichever one already holds that slot
+  // stops that at the source.
+  function anotherItemIsActive(item) {
+    var status = state.status;
+    if (!status || typeof status.talkId === "undefined") return false;
+    if (String(status.talkId) === String(item.talkId)) return false;
+    return !!(status.isRunning || status.isPaused);
+  }
+
+  function buildItemRow(item) {
+    var running = isRunning(item);
+    var paused = !running && isPaused(item);
+    var duration = plannedDuration(item);
+    var blockedByOther = !running && !paused && anotherItemIsActive(item);
+
+    var li = document.createElement("li");
+    li.className = "timer-card" + (running ? " running" : "") + (paused ? " paused" : "");
+
+    var title = document.createElement("div");
+    title.className = "timer-title";
+    title.textContent = item.talkTitle || ("Item " + item.talkId);
+
+    var cardBody = document.createElement("div");
+    cardBody.className = "card-body";
+
+    var leftCol = document.createElement("div");
+    leftCol.className = "left-col";
+
+    var adjustGroup = document.createElement("div");
+    adjustGroup.className = "adjust-group";
+
+    var durEl = document.createElement("div");
+    // Grey rather than green while running: a visual cue that it's locked
+    // and can't be adjusted until the talk is stopped.
+    durEl.className = "timer-duration" + (running ? " locked" : "");
+    durEl.textContent = fmtDuration(duration);
+
+    var minusBtn = document.createElement("button");
+    minusBtn.className = "adjust-btn";
+    minusBtn.textContent = "−";
+    minusBtn.disabled = running;
+    minusBtn.setAttribute("aria-label", "Decrease duration");
+    minusBtn.addEventListener("click", function () {
+      adjustDuration(item, -state.settings.step);
+    });
+
+    var plusBtn = document.createElement("button");
+    plusBtn.className = "adjust-btn";
+    plusBtn.textContent = "+";
+    plusBtn.disabled = running;
+    plusBtn.setAttribute("aria-label", "Increase duration");
+    plusBtn.addEventListener("click", function () {
+      adjustDuration(item, state.settings.step);
+    });
+
+    adjustGroup.appendChild(minusBtn);
+    adjustGroup.appendChild(durEl);
+    adjustGroup.appendChild(plusBtn);
+
+    leftCol.appendChild(adjustGroup);
+
+    // Start/Stop sits beside the left column (duration + LIVE/LAST stacked
+    // vertically), vertically centred against however tall that column is —
+    // so LIVE lines up directly under the duration digits above it.
+    var controls = document.createElement("div");
+    controls.className = "control-group";
+    var isPending = !!state.pending[item.talkId];
+
+    if (isPending) {
+      // The button disappears the instant it's tapped, rather than guessing
+      // what OnlyT will say. It reappears, showing the real state, once the
+      // actual response (via the next refresh) confirms it.
+      var pendingEl = document.createElement("div");
+      pendingEl.className = "btn pending";
+      pendingEl.textContent = "…";
+      controls.appendChild(pendingEl);
+    } else if (blockedByOther) {
+      // Only one talk can genuinely be live in OnlyT at a time; disabling
+      // Start everywhere else prevents the double-press race that caused the
+      // glitchy behaviour, rather than just hoping nobody taps two at once.
+      var blockedBtn = document.createElement("button");
+      blockedBtn.className = "btn start disabled";
+      blockedBtn.textContent = "Start";
+      blockedBtn.disabled = true;
+      blockedBtn.title = "Stop the currently running timer first";
+      controls.appendChild(blockedBtn);
+    } else {
+      var startStopBtn = document.createElement("button");
+      startStopBtn.className = "btn " + (running ? "stop" : "start");
+      startStopBtn.textContent = running ? "Stop" : (paused ? "Resume" : "Start");
+      startStopBtn.addEventListener("click", function () {
+        toggleRunning(item, running);
+      });
+      controls.appendChild(startStopBtn);
+
+      if (paused) {
+        var resetBtn = document.createElement("button");
+        resetBtn.className = "btn secondary";
+        resetBtn.textContent = "Reset";
+        resetBtn.title = "Stop and reset to the full planned duration";
+        resetBtn.addEventListener("click", function () {
+          toggleRunning(item, true);
+        });
+        controls.appendChild(resetBtn);
+      }
+    }
+
+    // LIVE/LAST sit directly under the duration digits, in the same left
+    // column, rather than under the whole row — keeping them column-aligned
+    // with the timer above instead of the Start/Stop button beside them.
+    var statusRow = document.createElement("div");
+    statusRow.className = "status-row";
+
+    // A live, ticking "how much time is actually left" readout, separate from
+    // the adjustable preset duration above. Only built for the one item that's
+    // actually running/paused right now — tickLiveCountdown() fills it in and
+    // keeps it moving every half-second, independent of the poll cycle.
+    if (running || paused) {
+      var liveWrap = document.createElement("div");
+      liveWrap.className = "live-wrap";
+      liveWrap.setAttribute("data-talk-id", String(item.talkId));
+      var liveCaption = document.createElement("div");
+      liveCaption.className = "live-caption";
+      liveCaption.textContent = "LIVE";
+      var liveEl = document.createElement("div");
+      liveEl.className = "live-countdown";
+      liveWrap.appendChild(liveCaption);
+      liveWrap.appendChild(liveEl);
+      statusRow.appendChild(liveWrap);
+    }
+
+    // Once stopped, a persistent note of how that run actually went versus the
+    // plan — so if the chairman later asks how a student did for time, it's
+    // still visible without anyone having had to write it down.
+    var completedDelta = completedDeltaSecs(item);
+    if (!running && !paused && completedDelta !== null && state.completedThisSession[item.talkId]) {
+      var lastWrap = document.createElement("div");
+      lastWrap.className = "live-wrap";
+      var lastCaption = document.createElement("div");
+      lastCaption.className = "live-caption";
+      lastCaption.textContent = "LAST";
+      var lastEl = document.createElement("div");
+      lastEl.className = "live-countdown" + (completedDelta > 0 ? " overtime" : "");
+      lastEl.textContent = fmtCompletedDelta(completedDelta);
+      lastWrap.appendChild(lastCaption);
+      lastWrap.appendChild(lastEl);
+      statusRow.appendChild(lastWrap);
+    }
+
+    if (statusRow.children.length) leftCol.appendChild(statusRow);
+
+    cardBody.appendChild(leftCol);
+    cardBody.appendChild(controls);
+
+    li.appendChild(title);
+    li.appendChild(cardBody);
+    return li;
+  }
+
+  function render() {
+    els.list.innerHTML = "";
+    if (!state.items.length) {
+      els.empty.textContent = "No agenda items found. Check your connection settings.";
+      els.empty.classList.remove("hidden");
+      return;
+    }
+    // OnlyT only ever has one meeting's items loaded at a time, so if the selected
+    // tab doesn't match what's actually loaded on the PC, every item gets filtered
+    // out here — show a message explaining that, rather than just a blank screen.
+    if (!itemsForCurrentMode(state.items).length) {
+      els.empty.textContent = "The timer app hasn't loaded any data for this meeting. Try the other tab.";
+      els.empty.classList.remove("hidden");
+      return;
+    }
+    els.empty.classList.add("hidden");
+    renderBody();
+    // render() rebuilds the whole list from scratch (including the live-countdown
+    // placeholders, which start hidden), so immediately fill them in rather than
+    // waiting for tickLiveCountdown()'s own schedule — otherwise every poll-driven
+    // render causes a brief hide/show flicker tied to the poll interval.
+    tickLiveCountdown();
+  }
+
+  function renderBody() {
+
+    var sections = groupBySection(state.items);
+
+    sections.forEach(function (section) {
+      var collapsed = !!state.collapsed[section.key];
+      var colorClass = sectionColorClass(section.key);
+
+      var sectionLi = document.createElement("li");
+      sectionLi.className = "section-group " + colorClass;
+
+      var header = document.createElement("button");
+      header.className = "section-header";
+      header.setAttribute("aria-expanded", String(!collapsed));
+
+      var headerLabel = document.createElement("span");
+      headerLabel.className = "section-header-label";
+      headerLabel.textContent = section.label;
+
+      var chevron = document.createElement("span");
+      chevron.className = "section-chevron" + (collapsed ? " collapsed" : "");
+      chevron.textContent = "▾"; // ▾
+
+      header.appendChild(headerLabel);
+      header.appendChild(chevron);
+      header.addEventListener("click", function () {
+        state.collapsed[section.key] = !state.collapsed[section.key];
+        render();
+      });
+
+      var body = document.createElement("ul");
+      body.className = "section-body" + (collapsed ? " hidden" : "");
+      section.items.forEach(function (item) {
+        body.appendChild(buildItemRow(item));
+      });
+
+      sectionLi.appendChild(header);
+      sectionLi.appendChild(body);
+      els.list.appendChild(sectionLi);
+    });
+  }
+
+  function adjustDuration(item, deltaSeconds) {
+    var newLocal = Math.max(0, plannedDuration(item) + deltaSeconds);
+    item.modifiedDurationSecs = newLocal;
+    render();
+
+    apiFetch("/timers/" + item.talkId + "/duration", {
+      method: "POST",
+      body: { deltaSeconds: deltaSeconds }
+    }).then(function (resp) {
+      if (resp && typeof resp.newDurationSecs === "number") {
+        item.modifiedDurationSecs = resp.newDurationSecs;
+        render();
+      } else {
+        refresh();
+      }
+    }).catch(function (err) {
+      showBanner("Could not adjust duration: " + err.message);
+      refresh();
+    });
+  }
+
+  function wait(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  // OnlyT can take a little while after a Start/Stop command before its own
+  // internal status actually reflects the change (observed: a single refresh
+  // straight after the command can still read the old state). So rather than
+  // trusting the first check, this polls every 300ms, for up to ~6 seconds,
+  // until the real state matches what was just requested.
+  function waitForExpectedRunning(item, expectRunning, attemptsLeft) {
+    if (attemptsLeft === undefined) attemptsLeft = 20;
+    return refresh().then(function () {
+      if (isRunning(item) === expectRunning) return;
+      if (attemptsLeft <= 0) return;
+      return wait(300).then(function () {
+        return waitForExpectedRunning(item, expectRunning, attemptsLeft - 1);
+      });
+    });
+  }
+
+  function toggleRunning(item, currentlyRunning) {
+    // The button disappears immediately (pending), with no guess at the outcome.
+    // It only comes back — showing the real Start/Stop/Resume — once the status
+    // OnlyT reports has actually caught up with the command just sent.
+    state.pending[item.talkId] = true;
+    render();
+
+    var path = "/timers/" + item.talkId;
+    var req = currentlyRunning
+      ? apiFetch(path, { method: "DELETE" })
+      : apiFetch(path, { method: "POST" });
+    req.then(function () {
+      return waitForExpectedRunning(item, !currentlyRunning);
+    }).catch(function (err) {
+      showBanner("Could not " + (currentlyRunning ? "stop" : "start") + " timer: " + err.message);
+    }).then(function () {
+      delete state.pending[item.talkId];
+      render();
+    });
+  }
+
+  // Anchors a point-in-time reading from OnlyT (elapsed-so-far, target) to the
+  // moment it arrived, so tickLiveCountdown() can keep counting smoothly in
+  // between polls instead of only updating once every few seconds.
+  function buildLiveClock(status) {
+    if (!status || typeof status.talkId === "undefined") return null;
+    if (typeof status.targetSeconds !== "number") return null;
+    return {
+      talkId: status.talkId,
+      targetSeconds: status.targetSeconds,
+      baseElapsed: parseElapsed(status.timeElapsed),
+      syncedAt: Date.now(),
+      isRunning: !!status.isRunning,
+      isPaused: !!status.isPaused
+    };
+  }
+
+  function tickLiveCountdown() {
+    // The "LAST" completed-delta badge reuses the .live-wrap styling but has no
+    // data-talk-id and must never be touched here — only the ticking ones.
+    var nodes = els.list.querySelectorAll(".live-wrap[data-talk-id]");
+    var clock = state.liveClock;
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var matches = clock && String(clock.talkId) === node.getAttribute("data-talk-id");
+      var show = matches && (clock.isRunning || clock.isPaused);
+      if (!show) {
+        node.classList.add("hidden");
+        continue;
+      }
+      var elapsed = clock.baseElapsed + (clock.isRunning ? (Date.now() - clock.syncedAt) / 1000 : 0);
+      var remaining = clock.targetSeconds - elapsed;
+      var countdownEl = node.querySelector(".live-countdown");
+      countdownEl.textContent = fmtSigned(remaining);
+      countdownEl.className = "live-countdown" + (remaining <= 0 ? " overtime" : (remaining <= 30 ? " warn" : ""));
+      node.classList.remove("hidden");
+    }
+  }
+
+  function refresh() {
+    if (!hasValidConnection()) {
+      state.items = [];
+      render();
+      return Promise.resolve();
+    }
+    // The automatic poll and an explicit post-tap refresh can overlap. If a slower,
+    // older request resolves after a newer one, it must not overwrite the fresher
+    // data it raced with — so each call is tagged, and only the latest one applies.
+    var token = ++state.refreshToken;
+    var prevStatus = state.status;
+    return apiFetch("/timers").then(function (data) {
+      if (token !== state.refreshToken) return; // a newer refresh has already landed
+      var list = data && (data.timerInfo || data.items || data);
+      state.items = Array.isArray(list) ? list : [];
+      state.status = (data && data.status) || null;
+      // Only mark a talk's LAST badge visible once we've actually watched it go
+      // from running to stopped during this page load — never from OnlyT's own
+      // leftover completedTimeSecs value from before the webapp was opened.
+      if (prevStatus && prevStatus.isRunning && typeof prevStatus.talkId !== "undefined") {
+        var stillRunningSame = state.status && state.status.isRunning &&
+          String(state.status.talkId) === String(prevStatus.talkId);
+        if (!stillRunningSame) {
+          state.completedThisSession[prevStatus.talkId] = true;
+        }
+      }
+      state.liveClock = buildLiveClock(state.status);
+      showBanner(null);
+      render();
+    }).catch(function (err) {
+      if (token !== state.refreshToken) return;
+      showBanner("Not connected: " + err.message);
+    });
+  }
+
+  function startPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    var ms = Math.max(1, Number(state.settings.poll) || DEFAULTS.poll) * 1000;
+    state.pollTimer = setInterval(refresh, ms);
+  }
+
+  function ringBell() {
+    apiFetch("/bell", { method: "POST" }).catch(function (err) {
+      showBanner("Could not ring bell: " + err.message);
+    });
+  }
+
+  function openSettings() {
+    els.ipInput.value = state.settings.ip;
+    els.portInput.value = state.settings.port;
+    els.stepInput.value = state.settings.step;
+    els.pollInput.value = state.settings.poll;
+    els.testResult.textContent = "";
+    els.versionLabel.textContent = "Version " + APP_VERSION + " (built " + BUILD_DATE + ")";
+    els.overlay.classList.remove("hidden");
+  }
+
+  function closeSettings() {
+    els.overlay.classList.add("hidden");
+  }
+
+  function openAbout() {
+    els.aboutOverlay.classList.remove("hidden");
+  }
+
+  function closeAbout() {
+    els.aboutOverlay.classList.add("hidden");
+  }
+
+  function testConnection() {
+    var tmp = {
+      ip: els.ipInput.value.trim(),
+      port: els.portInput.value.trim() || DEFAULTS.port
+    };
+    els.testResult.textContent = "Testing...";
+    var url = "http://" + tmp.ip + ":" + tmp.port + "/api/v4/system";
+    fetch(url).then(function (res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      els.testResult.textContent = "Connected OK";
+      els.testResult.style.color = "#3ba55d";
+    }).catch(function (err) {
+      els.testResult.textContent = "Failed: " + err.message;
+      els.testResult.style.color = "#e0453f";
+    });
+  }
+
+  function saveAndApply() {
+    var s = {
+      ip: els.ipInput.value.trim(),
+      port: els.portInput.value.trim() || DEFAULTS.port,
+      step: Number(els.stepInput.value) || DEFAULTS.step,
+      poll: Number(els.pollInput.value) || DEFAULTS.poll
+    };
+    saveSettings(s);
+    closeSettings();
+    refresh();
+    startPolling();
+  }
+
+  function renderModeTabs() {
+    var buttons = els.modeTabs.querySelectorAll(".mode-tab");
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      btn.classList.toggle("active", btn.getAttribute("data-mode") === state.meetingMode);
+    }
+  }
+
+  // A manual tap overrides the auto day-based pick, but only for this page
+  // load — nothing is saved, so the next time the app is opened it goes back
+  // to auto-detecting from today's date rather than getting stuck on whatever
+  // was last tapped.
+  function setMeetingMode(mode) {
+    if (mode === state.meetingMode) return;
+    state.meetingMode = mode;
+    renderModeTabs();
+    render();
+  }
+
+  function clearAllLast() {
+    state.completedThisSession = {};
+    render();
+  }
+
+  function openClearConfirm() {
+    els.clearConfirmOverlay.classList.remove("hidden");
+  }
+
+  function closeClearConfirm() {
+    els.clearConfirmOverlay.classList.add("hidden");
+  }
+
+  els.settingsBtn.addEventListener("click", openSettings);
+  els.closeSettingsBtn.addEventListener("click", closeSettings);
+  els.testBtn.addEventListener("click", testConnection);
+  els.saveBtn.addEventListener("click", saveAndApply);
+  els.bellBtn.addEventListener("click", ringBell);
+  // Clearing is destructive (loses every stopped talk's timing note for the
+  // session), so tapping the trash can asks first rather than clearing instantly.
+  els.clearLastBtn.addEventListener("click", openClearConfirm);
+  els.clearCancelBtn.addEventListener("click", closeClearConfirm);
+  els.clearConfirmBtn.addEventListener("click", function () {
+    clearAllLast();
+    closeClearConfirm();
+  });
+  els.aboutBtn.addEventListener("click", openAbout);
+  els.closeAboutBtn.addEventListener("click", closeAbout);
+  els.modeTabs.addEventListener("click", function (e) {
+    var btn = e.target.closest(".mode-tab");
+    if (!btn) return;
+    setMeetingMode(btn.getAttribute("data-mode"));
+  });
+
+  renderModeTabs();
+
+  if (!hasValidConnection()) {
+    openSettings();
+  } else {
+    refresh();
+  }
+  startPolling();
+  setInterval(tickLiveCountdown, 500);
+})();

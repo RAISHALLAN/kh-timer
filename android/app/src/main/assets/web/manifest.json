@@ -1,0 +1,10 @@
+{
+  "name": "KH Timer",
+  "short_name": "KH Timer",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#1b2430",
+  "theme_color": "#1b2430",
+  "orientation": "any",
+  "icons": []
+}

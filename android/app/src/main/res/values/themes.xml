@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.OnlyTRemotePlus" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:statusBarColor">#1b2430</item>
+        <item name="android:windowBackground">#1b2430</item>
+    </style>
+</resources>
