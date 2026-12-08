@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.3.0";
+  var APP_VERSION = "1.3.1";
   var BUILD_DATE = "2026-12-08";
 
   var state = {
@@ -19,6 +19,13 @@
     collapsed: {}, // sectionKey -> bool
     pending: {}, // talkId -> true while a start/stop request is in flight
     refreshToken: 0, // guards against an older, slower refresh() overwriting a newer one
+    // talkId -> seconds, while a duration adjust is in flight or not yet confirmed
+    // by OnlyT. Every refresh() replaces state.items with brand new objects (by
+    // reference), so a plain "set a field on this item" update gets silently lost
+    // the moment a poll lands in between the tap and OnlyT's response — this
+    // override is keyed by talkId instead, so it survives that regardless of
+    // which item object is currently in state.items.
+    durationOverride: {},
     liveClock: null, // the one currently-live talk's countdown anchor, re-synced on every refresh
     completedThisSession: {} // talkId -> true once observed to stop running during this page load;
     // deliberately in-memory only (never persisted), so a close/reopen of the
@@ -183,10 +190,26 @@
     return status.isPaused && String(status.talkId) === String(item.talkId);
   }
 
-  function plannedDuration(item) {
+  // The raw value OnlyT itself last reported — ignores any not-yet-confirmed
+  // local override, so it's safe to use when checking whether OnlyT has
+  // actually caught up with a change just sent.
+  function rawPlannedDuration(item) {
     if (typeof item.modifiedDurationSecs === "number") return item.modifiedDurationSecs;
     if (typeof item.originalDurationSecs === "number") return item.originalDurationSecs;
     return 0;
+  }
+
+  function plannedDuration(item) {
+    var override = state.durationOverride[item.talkId];
+    if (typeof override === "number") return override;
+    return rawPlannedDuration(item);
+  }
+
+  function getItemByTalkId(talkId) {
+    for (var i = 0; i < state.items.length; i++) {
+      if (String(state.items[i].talkId) === String(talkId)) return state.items[i];
+    }
+    return null;
   }
 
   function sectionLabel(item) {
@@ -494,29 +517,51 @@
     });
   }
 
-  function adjustDuration(item, deltaSeconds) {
-    var newLocal = Math.max(0, plannedDuration(item) + deltaSeconds);
-    item.modifiedDurationSecs = newLocal;
-    render();
+  function wait(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
 
-    apiFetch("/timers/" + item.talkId + "/duration", {
-      method: "POST",
-      body: { deltaSeconds: deltaSeconds }
-    }).then(function (resp) {
-      if (resp && typeof resp.newDurationSecs === "number") {
-        item.modifiedDurationSecs = resp.newDurationSecs;
-        render();
-      } else {
-        refresh();
-      }
-    }).catch(function (err) {
-      showBanner("Could not adjust duration: " + err.message);
-      refresh();
+  // Mirrors waitForExpectedRunning below: polls until OnlyT's own reported
+  // duration actually matches what was just sent, rather than trusting the
+  // very next refresh (which can still be a request that was already in
+  // flight before OnlyT finished applying the change).
+  function waitForExpectedDuration(talkId, expectedSecs, attemptsLeft) {
+    if (attemptsLeft === undefined) attemptsLeft = 20;
+    return refresh().then(function () {
+      var item = getItemByTalkId(talkId);
+      if (item && rawPlannedDuration(item) === expectedSecs) return;
+      if (attemptsLeft <= 0) return;
+      return wait(300).then(function () {
+        return waitForExpectedDuration(talkId, expectedSecs, attemptsLeft - 1);
+      });
     });
   }
 
-  function wait(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  function adjustDuration(item, deltaSeconds) {
+    var talkId = item.talkId;
+    var target = Math.max(0, plannedDuration(item) + deltaSeconds);
+    // Held here, keyed by talkId rather than on the item object itself, so it
+    // survives any poll that lands before OnlyT confirms the change (a poll
+    // replaces every item object in state.items, which previously meant this
+    // update could land on an object no longer shown on screen at all).
+    state.durationOverride[talkId] = target;
+    render();
+
+    apiFetch("/timers/" + talkId + "/duration", {
+      method: "POST",
+      body: { deltaSeconds: deltaSeconds }
+    }).then(function (resp) {
+      var expected = (resp && typeof resp.newDurationSecs === "number") ? resp.newDurationSecs : target;
+      state.durationOverride[talkId] = expected;
+      render();
+      return waitForExpectedDuration(talkId, expected);
+    }).catch(function (err) {
+      showBanner("Could not adjust duration: " + err.message);
+      return refresh();
+    }).then(function () {
+      delete state.durationOverride[talkId];
+      render();
+    });
   }
 
   // OnlyT can take a little while after a Start/Stop command before its own
