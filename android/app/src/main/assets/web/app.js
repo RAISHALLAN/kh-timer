@@ -1,10 +1,10 @@
 (function () {
   "use strict";
 
-  var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3 };
+  var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.2.3";
-  var BUILD_DATE = "2026-12-06";
+  var APP_VERSION = "1.3.0";
+  var BUILD_DATE = "2026-12-08";
 
   var state = {
     settings: loadSettings(),
@@ -36,6 +36,7 @@
     portInput: document.getElementById("portInput"),
     stepInput: document.getElementById("stepInput"),
     pollInput: document.getElementById("pollInput"),
+    apiCodeInput: document.getElementById("apiCodeInput"),
     testBtn: document.getElementById("testBtn"),
     saveBtn: document.getElementById("saveBtn"),
     closeSettingsBtn: document.getElementById("closeSettingsBtn"),
@@ -86,9 +87,18 @@
     options = options || {};
     var url = baseUrl() + path;
     var opts = Object.assign({ method: "GET" }, options);
+    opts.headers = Object.assign({}, opts.headers || {});
     if (opts.body && typeof opts.body !== "string") {
-      opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
+    }
+    // OnlyT's own optional "Programming API" security code, set in OnlyT's
+    // Settings > Programming API > Code field. When OnlyT has one configured
+    // it rejects every request (401) that doesn't carry it as this header —
+    // the Start/Stop/duration taps then look like they're being silently
+    // ignored or reset, when really they're just being refused.
+    if (state.settings.apiCode) {
+      opts.headers["ApiCode"] = state.settings.apiCode;
     }
     return fetch(url, opts).then(function (res) {
       if (!res.ok) {
@@ -636,6 +646,7 @@
     els.portInput.value = state.settings.port;
     els.stepInput.value = state.settings.step;
     els.pollInput.value = state.settings.poll;
+    els.apiCodeInput.value = state.settings.apiCode;
     els.testResult.textContent = "";
     els.versionLabel.textContent = "Version " + APP_VERSION + " (built " + BUILD_DATE + ")";
     els.overlay.classList.remove("hidden");
@@ -675,7 +686,8 @@
       ip: els.ipInput.value.trim(),
       port: els.portInput.value.trim() || DEFAULTS.port,
       step: Number(els.stepInput.value) || DEFAULTS.step,
-      poll: Number(els.pollInput.value) || DEFAULTS.poll
+      poll: Number(els.pollInput.value) || DEFAULTS.poll,
+      apiCode: els.apiCodeInput.value.trim()
     };
     saveSettings(s);
     closeSettings();
