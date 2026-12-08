@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.3.3";
+  var APP_VERSION = "1.4.0";
   var BUILD_DATE = "2026-12-08";
 
   var state = {
@@ -26,6 +26,7 @@
     // override is keyed by talkId instead, so it survives that regardless of
     // which item object is currently in state.items.
     durationOverride: {},
+    durationOverrideSetAt: {}, // talkId -> Date.now(), for the same staleness check as state.pending
     liveClock: null, // the one currently-live talk's countdown anchor, re-synced on every refresh
     actionBannerTimer: null, // clears the action-feedback banner after it's had a few seconds to be read
     completedThisSession: {} // talkId -> true once observed to stop running during this page load;
@@ -490,7 +491,38 @@
     return li;
   }
 
+  // A phone/tablet's browser can suspend or heavily throttle JS timers while
+  // its screen is off or the app is backgrounded — observed in the field as a
+  // Stop/Start tap left stuck showing "…" indefinitely, because the retry/
+  // confirm chain that would normally clear it within ~7s got paused along
+  // with everything else. Rather than trust that chain alone, every render()
+  // also checks the real wall-clock age of each pending flag directly, so a
+  // stuck one gets cleared (and the real state shown) as soon as anything
+  // runs again — a poll tick, a tap, or the page becoming visible again —
+  // regardless of whether the original action's own timers ever resume.
+  function clearStalePending() {
+    var now = Date.now();
+    var hadStale = false;
+    Object.keys(state.pending).forEach(function (talkId) {
+      if (now - state.pending[talkId] > 15000) {
+        delete state.pending[talkId];
+        hadStale = true;
+      }
+    });
+    Object.keys(state.durationOverrideSetAt).forEach(function (talkId) {
+      if (now - state.durationOverrideSetAt[talkId] > 15000) {
+        delete state.durationOverride[talkId];
+        delete state.durationOverrideSetAt[talkId];
+        hadStale = true;
+      }
+    });
+    if (hadStale) {
+      showActionBanner("A previous action took too long to confirm — showing OnlyT's current state. Try again if needed.");
+    }
+  }
+
   function render() {
+    clearStalePending();
     els.list.innerHTML = "";
     if (!state.items.length) {
       els.empty.textContent = "No agenda items found. Check your connection settings.";
@@ -586,8 +618,11 @@
     // Held here, keyed by talkId rather than on the item object itself, so it
     // survives any poll that lands before OnlyT confirms the change (a poll
     // replaces every item object in state.items, which previously meant this
-    // update could land on an object no longer shown on screen at all).
+    // update could land on an object no longer shown on screen at all). The
+    // timestamp alongside it is what clearStalePending() uses to notice if
+    // this never gets cleared out (see that function for why).
     state.durationOverride[talkId] = target;
+    state.durationOverrideSetAt[talkId] = Date.now();
     render();
 
     apiFetchRetrying("/timers/" + talkId + "/duration", {
@@ -607,6 +642,7 @@
       return refresh();
     }).then(function () {
       delete state.durationOverride[talkId];
+      delete state.durationOverrideSetAt[talkId];
       render();
     });
   }
@@ -632,8 +668,10 @@
   function toggleRunning(item, currentlyRunning) {
     // The button disappears immediately (pending), with no guess at the outcome.
     // It only comes back — showing the real Start/Stop/Resume — once the status
-    // OnlyT reports has actually caught up with the command just sent.
-    state.pending[item.talkId] = true;
+    // OnlyT reports has actually caught up with the command just sent. Stored as
+    // a timestamp, not just true/false, so a stuck one can be told apart from a
+    // freshly-started one — see clearStalePending().
+    state.pending[item.talkId] = Date.now();
     render();
 
     var path = "/timers/" + item.talkId;
@@ -856,4 +894,12 @@
   }
   startPolling();
   setInterval(tickLiveCountdown, 500);
+
+  // The regular poll interval can itself be delayed by the same background
+  // throttling that got a pending Start/Stop stuck (see clearStalePending
+  // above) — so rather than wait for that to catch up on its own schedule,
+  // grab a fresh refresh the moment the screen/tab is active again.
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") refresh();
+  });
 })();
