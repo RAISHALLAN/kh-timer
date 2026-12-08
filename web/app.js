@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.3.2";
+  var APP_VERSION = "1.3.3";
   var BUILD_DATE = "2026-12-08";
 
   var state = {
@@ -118,6 +118,28 @@
       var ct = res.headers.get("content-type") || "";
       if (ct.indexOf("application/json") !== -1) return res.json();
       return res.text();
+    });
+  }
+
+  // fetch() itself rejects with a TypeError (e.g. "Failed to fetch") for a
+  // real network failure — a dropped Wi-Fi packet, OnlyT momentarily
+  // unreachable — as opposed to the plain Error with an "HTTP ..." message
+  // apiFetch throws above for a response that came back but wasn't ok (401,
+  // 400, etc). Only the former is worth retrying silently: retrying an
+  // actual rejection from OnlyT would just get the same answer again.
+  function isNetworkError(err) {
+    return err instanceof TypeError;
+  }
+
+  // Used for the write actions a person is actively waiting on (Start/Stop,
+  // duration, bell) — a single-blip "Failed to fetch" on a local Wi-Fi
+  // network is common enough that it shouldn't need a manual retry tap.
+  // Polling (refresh()) doesn't need this: it already retries every poll
+  // interval on its own.
+  function apiFetchRetrying(path, options) {
+    return apiFetch(path, options).catch(function (err) {
+      if (!isNetworkError(err)) throw err;
+      return wait(500).then(function () { return apiFetch(path, options); });
     });
   }
 
@@ -568,7 +590,7 @@
     state.durationOverride[talkId] = target;
     render();
 
-    apiFetch("/timers/" + talkId + "/duration", {
+    apiFetchRetrying("/timers/" + talkId + "/duration", {
       method: "POST",
       body: { deltaSeconds: deltaSeconds }
     }).then(function (resp) {
@@ -616,8 +638,8 @@
 
     var path = "/timers/" + item.talkId;
     var req = currentlyRunning
-      ? apiFetch(path, { method: "DELETE" })
-      : apiFetch(path, { method: "POST" });
+      ? apiFetchRetrying(path, { method: "DELETE" })
+      : apiFetchRetrying(path, { method: "POST" });
     req.then(function () {
       return waitForExpectedRunning(item, !currentlyRunning);
     }).then(function (confirmed) {
@@ -713,7 +735,7 @@
   }
 
   function ringBell() {
-    apiFetch("/bell", { method: "POST" }).catch(function (err) {
+    apiFetchRetrying("/bell", { method: "POST" }).catch(function (err) {
       showActionBanner("Could not ring bell: " + err.message);
     });
   }
