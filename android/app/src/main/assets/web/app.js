@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.3.1";
+  var APP_VERSION = "1.3.2";
   var BUILD_DATE = "2026-12-08";
 
   var state = {
@@ -27,6 +27,7 @@
     // which item object is currently in state.items.
     durationOverride: {},
     liveClock: null, // the one currently-live talk's countdown anchor, re-synced on every refresh
+    actionBannerTimer: null, // clears the action-feedback banner after it's had a few seconds to be read
     completedThisSession: {} // talkId -> true once observed to stop running during this page load;
     // deliberately in-memory only (never persisted), so a close/reopen of the
     // webapp starts with none of OnlyT's own leftover completedTimeSecs shown.
@@ -36,6 +37,7 @@
     list: document.getElementById("timerList"),
     empty: document.getElementById("emptyState"),
     banner: document.getElementById("connectionBanner"),
+    actionBanner: document.getElementById("actionBanner"),
     settingsBtn: document.getElementById("settingsBtn"),
     bellBtn: document.getElementById("bellBtn"),
     overlay: document.getElementById("settingsOverlay"),
@@ -127,6 +129,21 @@
     }
     els.banner.textContent = msg;
     els.banner.classList.remove("hidden");
+  }
+
+  // For Start/Stop/duration feedback specifically — separate from showBanner()
+  // above, which refresh() clears on every successful poll (every few
+  // seconds). A message here would otherwise flash for under a second before
+  // the very next background poll wiped it, making real failures look like
+  // nothing happened at all. This one is only ever cleared by its own timer
+  // or the next action, so it's actually readable.
+  function showActionBanner(msg) {
+    clearTimeout(state.actionBannerTimer);
+    els.actionBanner.textContent = msg;
+    els.actionBanner.classList.remove("hidden");
+    state.actionBannerTimer = setTimeout(function () {
+      els.actionBanner.classList.add("hidden");
+    }, 8000);
   }
 
   function fmtDuration(totalSecs) {
@@ -525,12 +542,16 @@
   // duration actually matches what was just sent, rather than trusting the
   // very next refresh (which can still be a request that was already in
   // flight before OnlyT finished applying the change).
+  // Resolves true once confirmed, false if it gave up without ever seeing a
+  // match — callers use that to tell a real confirmation apart from a silent
+  // timeout (e.g. another device changing the same timer at the same time),
+  // rather than just quietly reverting with no explanation.
   function waitForExpectedDuration(talkId, expectedSecs, attemptsLeft) {
     if (attemptsLeft === undefined) attemptsLeft = 20;
     return refresh().then(function () {
       var item = getItemByTalkId(talkId);
-      if (item && rawPlannedDuration(item) === expectedSecs) return;
-      if (attemptsLeft <= 0) return;
+      if (item && rawPlannedDuration(item) === expectedSecs) return true;
+      if (attemptsLeft <= 0) return false;
       return wait(300).then(function () {
         return waitForExpectedDuration(talkId, expectedSecs, attemptsLeft - 1);
       });
@@ -555,8 +576,12 @@
       state.durationOverride[talkId] = expected;
       render();
       return waitForExpectedDuration(talkId, expected);
+    }).then(function (confirmed) {
+      if (confirmed === false) {
+        showActionBanner("OnlyT hasn't confirmed the new duration — it may have been changed from another device just now. Try again.");
+      }
     }).catch(function (err) {
-      showBanner("Could not adjust duration: " + err.message);
+      showActionBanner("Could not adjust duration (OnlyT may have rejected it — a running timer's duration can't be changed): " + err.message);
       return refresh();
     }).then(function () {
       delete state.durationOverride[talkId];
@@ -569,11 +594,13 @@
   // straight after the command can still read the old state). So rather than
   // trusting the first check, this polls every 300ms, for up to ~6 seconds,
   // until the real state matches what was just requested.
+  // Resolves true once confirmed, false if it gave up without ever seeing a
+  // match — see waitForExpectedDuration above for why that distinction matters.
   function waitForExpectedRunning(item, expectRunning, attemptsLeft) {
     if (attemptsLeft === undefined) attemptsLeft = 20;
     return refresh().then(function () {
-      if (isRunning(item) === expectRunning) return;
-      if (attemptsLeft <= 0) return;
+      if (isRunning(item) === expectRunning) return true;
+      if (attemptsLeft <= 0) return false;
       return wait(300).then(function () {
         return waitForExpectedRunning(item, expectRunning, attemptsLeft - 1);
       });
@@ -593,8 +620,13 @@
       : apiFetch(path, { method: "POST" });
     req.then(function () {
       return waitForExpectedRunning(item, !currentlyRunning);
+    }).then(function (confirmed) {
+      if (confirmed === false) {
+        showActionBanner("OnlyT hasn't confirmed the " + (currentlyRunning ? "stop" : "start") +
+          " — another device may be controlling the same timer right now. Try again.");
+      }
     }).catch(function (err) {
-      showBanner("Could not " + (currentlyRunning ? "stop" : "start") + " timer: " + err.message);
+      showActionBanner("Could not " + (currentlyRunning ? "stop" : "start") + " timer: " + err.message);
     }).then(function () {
       delete state.pending[item.talkId];
       render();
@@ -682,7 +714,7 @@
 
   function ringBell() {
     apiFetch("/bell", { method: "POST" }).catch(function (err) {
-      showBanner("Could not ring bell: " + err.message);
+      showActionBanner("Could not ring bell: " + err.message);
     });
   }
 

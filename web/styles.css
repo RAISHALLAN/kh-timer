@@ -351,6 +351,14 @@ html, body {
   font-size: 14px;
 }
 
+/* Start/Stop/duration feedback — amber rather than the connection banner's
+   red, since this is "that action needs a retry", not "you're disconnected". */
+#actionBanner {
+  background: #4a3f1f;
+  border-color: var(--warn);
+  color: #ffe8b3;
+}
+
 .empty {
   color: var(--muted);
   text-align: center;
