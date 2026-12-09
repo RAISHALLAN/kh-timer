@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.4.3";
+  var APP_VERSION = "1.5.0";
   var BUILD_DATE = "2026-12-09";
 
   var state = {
@@ -51,6 +51,8 @@
     saveBtn: document.getElementById("saveBtn"),
     closeSettingsBtn: document.getElementById("closeSettingsBtn"),
     testResult: document.getElementById("testResult"),
+    diagnosticBtn: document.getElementById("diagnosticBtn"),
+    diagnosticResult: document.getElementById("diagnosticResult"),
     clearLastBtn: document.getElementById("clearLastBtn"),
     modeTabs: document.getElementById("modeTabs"),
     versionLabel: document.getElementById("versionLabel"),
@@ -806,6 +808,7 @@
     els.pollInput.value = state.settings.poll;
     els.apiCodeInput.value = state.settings.apiCode;
     els.testResult.textContent = "";
+    els.diagnosticResult.textContent = "";
     els.versionLabel.textContent = "Version " + APP_VERSION + " (built " + BUILD_DATE + ")";
     els.overlay.classList.remove("hidden");
   }
@@ -837,6 +840,46 @@
       els.testResult.textContent = "Failed: " + err.message;
       els.testResult.style.color = "#e0453f";
     });
+  }
+
+  // Pinpoints whether a plain bodyless request (like Start/Stop) reaches
+  // OnlyT while one carrying a JSON body (like duration-adjust) doesn't -
+  // the symptom reported at one venue but not at home. Uses an ID no real
+  // timer has, so OnlyT rejects every call with its own error response
+  // without starting, stopping or changing any real talk; "reached OnlyT"
+  // only needs a response to come back at all, error or not.
+  function runNetworkDiagnostic() {
+    els.diagnosticBtn.disabled = true;
+    els.diagnosticResult.textContent = "Running...";
+    var fakeId = "diagnostic-" + Date.now();
+    var lines = [];
+
+    function describe(promise) {
+      return promise.then(function () {
+        return "reached OnlyT (ok)";
+      }).catch(function (err) {
+        if (isNetworkError(err)) return "BLOCKED - request never reached OnlyT (" + err.message + ")";
+        return "reached OnlyT (responded: " + err.message + ")";
+      });
+    }
+
+    describe(apiFetch("/timers"))
+      .then(function (result) {
+        lines.push("1. GET, no body (baseline): " + result);
+        return describe(apiFetch("/timers/" + fakeId, { method: "POST" }));
+      })
+      .then(function (result) {
+        lines.push("2. POST, no body (like Start): " + result);
+        return describe(apiFetch("/timers/" + fakeId + "/duration", {
+          method: "POST",
+          body: { deltaSeconds: 1 }
+        }));
+      })
+      .then(function (result) {
+        lines.push("3. POST WITH a JSON body (like duration-adjust): " + result);
+        els.diagnosticResult.textContent = lines.join("\n");
+        els.diagnosticBtn.disabled = false;
+      });
   }
 
   function saveAndApply() {
@@ -888,6 +931,7 @@
   els.settingsBtn.addEventListener("click", openSettings);
   els.closeSettingsBtn.addEventListener("click", closeSettings);
   els.testBtn.addEventListener("click", testConnection);
+  els.diagnosticBtn.addEventListener("click", runNetworkDiagnostic);
   els.saveBtn.addEventListener("click", saveAndApply);
   els.bellBtn.addEventListener("click", ringBell);
   // Clearing is destructive (loses every stopped talk's timing note for the
