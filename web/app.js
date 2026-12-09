@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.4.2";
+  var APP_VERSION = "1.4.3";
   var BUILD_DATE = "2026-12-09";
 
   var state = {
@@ -99,7 +99,13 @@
     var opts = Object.assign({ method: "GET" }, options);
     opts.headers = Object.assign({}, opts.headers || {});
     if (opts.body && typeof opts.body !== "string") {
-      opts.headers["Content-Type"] = "application/json";
+      // OnlyT's own server never reads this header — it just parses whatever
+      // bytes arrive as JSON regardless of what Content-Type says — so this
+      // is free to pick: text/plain is one of the three CORS-"safe" content
+      // types (unlike application/json), and some routers' built-in security
+      // scanning inspects or blocks POST bodies specifically flagged as JSON,
+      // which application/json invites and text/plain doesn't.
+      opts.headers["Content-Type"] = "text/plain;charset=UTF-8";
       opts.body = JSON.stringify(opts.body);
     }
     // OnlyT's own optional "Programming API" security code, set in OnlyT's
