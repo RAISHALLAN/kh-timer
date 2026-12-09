@@ -3,8 +3,8 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.4.0";
-  var BUILD_DATE = "2026-12-08";
+  var APP_VERSION = "1.4.1";
+  var BUILD_DATE = "2026-12-09";
 
   var state = {
     settings: loadSettings(),
@@ -638,7 +638,14 @@
         showActionBanner("OnlyT hasn't confirmed the new duration — it may have been changed from another device just now. Try again.");
       }
     }).catch(function (err) {
-      showActionBanner("Could not adjust duration (OnlyT may have rejected it — a running timer's duration can't be changed): " + err.message);
+      // "Failed to fetch" (a TypeError) means the request never reached OnlyT at
+      // all — a real connectivity problem, not OnlyT saying no. The "running
+      // timer" explanation only applies to an actual HTTP rejection from OnlyT,
+      // so don't show it for a plain network failure — that's just confusing.
+      var explanation = isNetworkError(err)
+        ? "Could not reach OnlyT: "
+        : "Could not adjust duration (OnlyT may have rejected it — a running timer's duration can't be changed): ";
+      showActionBanner(explanation + err.message);
       return refresh();
     }).then(function () {
       delete state.durationOverride[talkId];
