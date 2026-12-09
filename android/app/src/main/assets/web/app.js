@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.5.0";
+  var APP_VERSION = "1.5.1";
   var BUILD_DATE = "2026-12-09";
 
   var state = {
@@ -842,16 +842,27 @@
     });
   }
 
-  // Pinpoints whether a plain bodyless request (like Start/Stop) reaches
-  // OnlyT while one carrying a JSON body (like duration-adjust) doesn't -
-  // the symptom reported at one venue but not at home. Uses an ID no real
-  // timer has, so OnlyT rejects every call with its own error response
-  // without starting, stopping or changing any real talk; "reached OnlyT"
-  // only needs a response to come back at all, error or not.
+  // Pinpoints whether the duration-adjust request reaches OnlyT at all. An
+  // earlier version of this test used a made-up talkId for every check, but
+  // a made-up ID turned out to be its own confound: Start (POST, no body) to
+  // a REAL item worked fine in the field, while this tool's bodyless POST to
+  // a FAKE id was reported blocked - meaning OnlyT (or something in front of
+  // it) likely mishandles an unrecognised id in a way that never responds,
+  // which has nothing to do with the real bug. So this now uses an actual
+  // loaded item's real talkId with deltaSeconds: 0 for the duration check -
+  // a genuine zero-effect call down the exact same code path the real +/-
+  // buttons use - and a manual OPTIONS request (never modifies anything, by
+  // OnlyT's own design) to test whether that URL is reachable at all,
+  // without the risk of a mismatched-id edge case or of an unwanted real
+  // Start/Stop.
   function runNetworkDiagnostic() {
+    if (!state.items.length) {
+      els.diagnosticResult.textContent = "Switch to Weekday/Weekend Meeting first so a real agenda item is loaded to test against.";
+      return;
+    }
     els.diagnosticBtn.disabled = true;
     els.diagnosticResult.textContent = "Running...";
-    var fakeId = "diagnostic-" + Date.now();
+    var realId = state.items[0].talkId;
     var lines = [];
 
     function describe(promise) {
@@ -865,18 +876,18 @@
 
     describe(apiFetch("/timers"))
       .then(function (result) {
-        lines.push("1. GET, no body (baseline): " + result);
-        return describe(apiFetch("/timers/" + fakeId, { method: "POST" }));
+        lines.push("1. GET /timers (baseline): " + result);
+        return describe(apiFetch("/timers/" + realId + "/duration", { method: "OPTIONS" }));
       })
       .then(function (result) {
-        lines.push("2. POST, no body (like Start): " + result);
-        return describe(apiFetch("/timers/" + fakeId + "/duration", {
+        lines.push("2. OPTIONS to the duration URL (never changes anything): " + result);
+        return describe(apiFetch("/timers/" + realId + "/duration", {
           method: "POST",
-          body: { deltaSeconds: 1 }
+          body: { deltaSeconds: 0 }
         }));
       })
       .then(function (result) {
-        lines.push("3. POST WITH a JSON body (like duration-adjust): " + result);
+        lines.push("3. The real duration call, zero-effect (deltaSeconds: 0): " + result);
         els.diagnosticResult.textContent = lines.join("\n");
         els.diagnosticBtn.disabled = false;
       });

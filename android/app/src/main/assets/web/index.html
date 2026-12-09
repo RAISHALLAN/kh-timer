@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>KH Timer</title>
 <link rel="manifest" href="manifest.json">
-<link rel="stylesheet" href="styles.css?v=31">
+<link rel="stylesheet" href="styles.css?v=32">
 <meta name="theme-color" content="#1b2430">
 </head>
 <body>
@@ -58,7 +58,7 @@
     <p id="testResult"></p>
     <details class="diagnostic-details">
       <summary>Network diagnostic</summary>
-      <p class="diagnostic-hint">Safe to run any time, even mid-meeting &mdash; it only talks to a fake timer ID, so it can't start, stop or change anything real.</p>
+      <p class="diagnostic-hint">Safe to run any time, even mid-meeting &mdash; it never starts or stops anything, and its one real duration call uses a zero-second change (no actual effect). Switch to Weekday/Weekend Meeting first so there's an item to test against.</p>
       <button id="diagnosticBtn" class="btn secondary">Run network diagnostic</button>
       <pre id="diagnosticResult"></pre>
     </details>
@@ -94,6 +94,6 @@
   </div>
 </div>
 
-<script src="app.js?v=31"></script>
+<script src="app.js?v=32"></script>
 </body>
 </html>
