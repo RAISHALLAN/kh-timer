@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.4.1";
+  var APP_VERSION = "1.4.2";
   var BUILD_DATE = "2026-12-09";
 
   var state = {
@@ -137,10 +137,18 @@
   // network is common enough that it shouldn't need a manual retry tap.
   // Polling (refresh()) doesn't need this: it already retries every poll
   // interval on its own.
-  function apiFetchRetrying(path, options) {
+  function apiFetchRetrying(path, options, attemptsLeft) {
+    if (attemptsLeft === undefined) attemptsLeft = 3;
     return apiFetch(path, options).catch(function (err) {
-      if (!isNetworkError(err)) throw err;
-      return wait(500).then(function () { return apiFetch(path, options); });
+      if (!isNetworkError(err) || attemptsLeft <= 1) throw err;
+      // A busy venue Wi-Fi (many phones on the same network during a meeting,
+      // as opposed to quiet testing at home) can need more than one retry to
+      // get a request through — each attempt waits a little longer than the
+      // last rather than hammering an already-congested network.
+      var delayMs = (4 - attemptsLeft) * 500;
+      return wait(delayMs).then(function () {
+        return apiFetchRetrying(path, options, attemptsLeft - 1);
+      });
     });
   }
 
