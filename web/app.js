@@ -3,7 +3,7 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.5.1";
+  var APP_VERSION = "1.6.0";
   var BUILD_DATE = "2026-12-09";
 
   var state = {
@@ -29,14 +29,30 @@
     durationOverrideSetAt: {}, // talkId -> Date.now(), for the same staleness check as state.pending
     liveClock: null, // the one currently-live talk's countdown anchor, re-synced on every refresh
     actionBannerTimer: null, // clears the action-feedback banner after it's had a few seconds to be read
-    completedThisSession: {} // talkId -> true once observed to stop running during this page load;
+    completedThisSession: {}, // talkId -> true once observed to stop running during this page load;
     // deliberately in-memory only (never persisted), so a close/reopen of the
     // webapp starts with none of OnlyT's own leftover completedTimeSecs shown.
+    manual: {
+      running: false,
+      hasStarted: false, // false means "still showing the input fields' live value",
+      // true means "has a real remaining-time state of its own" (paused or counting
+      // down) - otherwise a fresh idle timer would show 0:00 instead of the entered duration
+      remainingAtStart: 0, // seconds remaining as of the last Start/Resume tap
+      startedAt: null // Date.now() at that tap; wall-clock based like liveClock, so a
+      // backgrounded/throttled tab still catches up correctly once it's active again
+    }
   };
 
   var els = {
     list: document.getElementById("timerList"),
     empty: document.getElementById("emptyState"),
+    manualTimer: document.getElementById("manualTimer"),
+    manualMinutesInput: document.getElementById("manualMinutesInput"),
+    manualSecondsInput: document.getElementById("manualSecondsInput"),
+    manualDisplay: document.getElementById("manualDisplay"),
+    manualStartBtn: document.getElementById("manualStartBtn"),
+    manualPauseBtn: document.getElementById("manualPauseBtn"),
+    manualResetBtn: document.getElementById("manualResetBtn"),
     banner: document.getElementById("connectionBanner"),
     actionBanner: document.getElementById("actionBanner"),
     settingsBtn: document.getElementById("settingsBtn"),
@@ -539,6 +555,16 @@
 
   function render() {
     clearStalePending();
+    if (state.meetingMode === "manual") {
+      els.list.classList.add("hidden");
+      els.empty.classList.add("hidden");
+      els.banner.classList.add("hidden");
+      els.manualTimer.classList.remove("hidden");
+      tickManualTimer();
+      return;
+    }
+    els.manualTimer.classList.add("hidden");
+    els.list.classList.remove("hidden");
     els.list.innerHTML = "";
     if (!state.items.length) {
       els.empty.textContent = "No agenda items found. Check your connection settings.";
@@ -754,6 +780,59 @@
     }
   }
 
+  function manualInputSecs() {
+    var m = Number(els.manualMinutesInput.value) || 0;
+    var s = Number(els.manualSecondsInput.value) || 0;
+    return Math.max(0, m * 60 + s);
+  }
+
+  // Wall-clock based, like buildLiveClock/tickLiveCountdown: derives the
+  // current remaining time from Date.now() rather than counting down ticks,
+  // so a screen-off/backgrounded phone (which can suspend setInterval for an
+  // unpredictable stretch) still shows the correct time the moment it's
+  // looked at again, instead of a countdown that silently fell behind.
+  function manualRemainingSecs() {
+    if (!state.manual.hasStarted) return manualInputSecs();
+    if (!state.manual.running) return state.manual.remainingAtStart;
+    var elapsed = (Date.now() - state.manual.startedAt) / 1000;
+    return state.manual.remainingAtStart - elapsed;
+  }
+
+  function manualStart() {
+    if (state.manual.running) return;
+    if (!state.manual.hasStarted || manualRemainingSecs() <= 0) {
+      state.manual.remainingAtStart = manualInputSecs();
+    }
+    state.manual.hasStarted = true;
+    state.manual.startedAt = Date.now();
+    state.manual.running = true;
+    tickManualTimer();
+  }
+
+  function manualPause() {
+    if (!state.manual.running) return;
+    state.manual.remainingAtStart = manualRemainingSecs();
+    state.manual.running = false;
+    tickManualTimer();
+  }
+
+  function manualReset() {
+    state.manual.running = false;
+    state.manual.hasStarted = false;
+    tickManualTimer();
+  }
+
+  function tickManualTimer() {
+    if (state.meetingMode !== "manual") return;
+    var remaining = manualRemainingSecs();
+    els.manualDisplay.textContent = remaining < 0 ? fmtSigned(remaining) : fmtDuration(remaining);
+    els.manualDisplay.className = "manual-display" + (remaining <= 0 ? " overtime" : (remaining <= 30 ? " warn" : ""));
+    els.manualStartBtn.classList.toggle("hidden", state.manual.running);
+    els.manualPauseBtn.classList.toggle("hidden", !state.manual.running);
+    els.manualMinutesInput.disabled = state.manual.running;
+    els.manualSecondsInput.disabled = state.manual.running;
+  }
+
   function refresh() {
     if (!hasValidConnection()) {
       state.items = [];
@@ -942,6 +1021,11 @@
   els.settingsBtn.addEventListener("click", openSettings);
   els.closeSettingsBtn.addEventListener("click", closeSettings);
   els.testBtn.addEventListener("click", testConnection);
+  els.manualStartBtn.addEventListener("click", manualStart);
+  els.manualPauseBtn.addEventListener("click", manualPause);
+  els.manualResetBtn.addEventListener("click", manualReset);
+  els.manualMinutesInput.addEventListener("input", tickManualTimer);
+  els.manualSecondsInput.addEventListener("input", tickManualTimer);
   els.diagnosticBtn.addEventListener("click", runNetworkDiagnostic);
   els.saveBtn.addEventListener("click", saveAndApply);
   els.bellBtn.addEventListener("click", ringBell);
@@ -969,7 +1053,10 @@
     refresh();
   }
   startPolling();
-  setInterval(tickLiveCountdown, 500);
+  setInterval(function () {
+    tickLiveCountdown();
+    tickManualTimer();
+  }, 500);
 
   // The regular poll interval can itself be delayed by the same background
   // throttling that got a pending Start/Stop stuck (see clearStalePending

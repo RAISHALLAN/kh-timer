@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>KH Timer</title>
 <link rel="manifest" href="manifest.json">
-<link rel="stylesheet" href="styles.css?v=32">
+<link rel="stylesheet" href="styles.css?v=33">
 <meta name="theme-color" content="#1b2430">
 </head>
 <body>
@@ -21,6 +21,7 @@
 <div id="modeTabs" class="mode-tabs">
   <button class="mode-tab" data-mode="weekday">Weekday Meeting</button>
   <button class="mode-tab" data-mode="weekend">Weekend Meeting</button>
+  <button class="mode-tab" data-mode="manual">Manual Timer</button>
 </div>
 
 <main id="main">
@@ -28,6 +29,22 @@
   <div id="actionBanner" class="banner hidden"></div>
   <ul id="timerList"></ul>
   <p id="emptyState" class="empty hidden">No agenda items found. Check your connection settings.</p>
+  <!-- Entirely standalone: no OnlyT connection, no network calls, nothing it
+       controls on the venue's own projected screen - just a plain local
+       countdown on this phone, for when OnlyT itself can't be reached or
+       isn't the point (no agenda item to attach to). -->
+  <div id="manualTimer" class="manual-timer hidden">
+    <div class="manual-duration-input">
+      <label>Min <input id="manualMinutesInput" type="number" min="0" inputmode="numeric" value="5"></label>
+      <label>Sec <input id="manualSecondsInput" type="number" min="0" max="59" inputmode="numeric" value="0"></label>
+    </div>
+    <div id="manualDisplay" class="manual-display">5:00</div>
+    <div class="manual-actions">
+      <button id="manualStartBtn" class="btn primary">Start</button>
+      <button id="manualPauseBtn" class="btn secondary hidden">Pause</button>
+      <button id="manualResetBtn" class="btn bordered">Reset</button>
+    </div>
+  </div>
 </main>
 
 <button id="clearLastBtn" class="icon-btn floating-trash" title="Clear all LAST times">&#128465;</button>
@@ -94,6 +111,6 @@
   </div>
 </div>
 
-<script src="app.js?v=32"></script>
+<script src="app.js?v=33"></script>
 </body>
 </html>
