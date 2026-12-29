@@ -3,8 +3,8 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.6.0";
-  var BUILD_DATE = "2026-12-09";
+  var APP_VERSION = "1.6.1";
+  var BUILD_DATE = "2026-12-29";
 
   var state = {
     settings: loadSettings(),
@@ -864,8 +864,22 @@
       render();
     }).catch(function (err) {
       if (token !== state.refreshToken) return;
+      // OnlyT's own rate limit on this endpoint (HTTP 503 "CLIENT_THROTTLED") is
+      // a routine, self-recovering blip - the next poll a few seconds later
+      // just works - not a real connection problem worth alarming the person
+      // running the meeting over. Note quietly and let that next poll be the
+      // retry, rather than showing a scary "Not connected" for something that's
+      // already fixing itself.
+      if (isThrottledError(err)) {
+        console.warn("OnlyT throttled this poll (will retry next cycle): " + err.message);
+        return;
+      }
       showBanner("Not connected: " + err.message);
     });
+  }
+
+  function isThrottledError(err) {
+    return /HTTP 503/.test(err.message) && /CLIENT[ _]THROTTLED/i.test(err.message);
   }
 
   function startPolling() {
