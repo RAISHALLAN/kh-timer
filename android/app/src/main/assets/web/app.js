@@ -3,8 +3,20 @@
 
   var DEFAULTS = { ip: "", port: "8096", step: 60, poll: 3, apiCode: "" };
   var STORAGE_KEY = "onlyt-remote-settings";
-  var APP_VERSION = "1.6.1";
+  var APP_VERSION = "1.6.2";
   var BUILD_DATE = "2026-12-29";
+  // OnlyT's own status endpoint, when its "Throttled" setting is on, rejects
+  // a request if it arrives less than 2000ms after the last one it accepted
+  // (confirmed from OnlyT's own source). The old 300ms re-check interval was
+  // far more aggressive than that, so most re-checks during a confirmation
+  // wait were themselves getting throttled rather than seeing real data -
+  // meaning a genuinely successful Start/Stop/duration change could still
+  // end up reported as "unconfirmed" purely because of this collision, not
+  // because anything was actually wrong. 2200ms leaves a safety margin above
+  // OnlyT's 2000ms minimum; the attempt count is cut from 20 to 4 to keep
+  // roughly the same ~6-9s total wait rather than ballooning it.
+  var CONFIRM_INTERVAL_MS = 2200;
+  var CONFIRM_ATTEMPTS = 4;
 
   var state = {
     settings: loadSettings(),
@@ -643,12 +655,12 @@
   // timeout (e.g. another device changing the same timer at the same time),
   // rather than just quietly reverting with no explanation.
   function waitForExpectedDuration(talkId, expectedSecs, attemptsLeft) {
-    if (attemptsLeft === undefined) attemptsLeft = 20;
+    if (attemptsLeft === undefined) attemptsLeft = CONFIRM_ATTEMPTS;
     return refresh().then(function () {
       var item = getItemByTalkId(talkId);
       if (item && rawPlannedDuration(item) === expectedSecs) return true;
       if (attemptsLeft <= 0) return false;
-      return wait(300).then(function () {
+      return wait(CONFIRM_INTERVAL_MS).then(function () {
         return waitForExpectedDuration(talkId, expectedSecs, attemptsLeft - 1);
       });
     });
@@ -699,16 +711,17 @@
   // OnlyT can take a little while after a Start/Stop command before its own
   // internal status actually reflects the change (observed: a single refresh
   // straight after the command can still read the old state). So rather than
-  // trusting the first check, this polls every 300ms, for up to ~6 seconds,
+  // trusting the first check, this polls a few more times (see
+  // CONFIRM_INTERVAL_MS/CONFIRM_ATTEMPTS above for why that interval matters)
   // until the real state matches what was just requested.
   // Resolves true once confirmed, false if it gave up without ever seeing a
   // match — see waitForExpectedDuration above for why that distinction matters.
   function waitForExpectedRunning(item, expectRunning, attemptsLeft) {
-    if (attemptsLeft === undefined) attemptsLeft = 20;
+    if (attemptsLeft === undefined) attemptsLeft = CONFIRM_ATTEMPTS;
     return refresh().then(function () {
       if (isRunning(item) === expectRunning) return true;
       if (attemptsLeft <= 0) return false;
-      return wait(300).then(function () {
+      return wait(CONFIRM_INTERVAL_MS).then(function () {
         return waitForExpectedRunning(item, expectRunning, attemptsLeft - 1);
       });
     });
